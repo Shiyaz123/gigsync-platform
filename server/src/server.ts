@@ -19,7 +19,7 @@ import { calculateJobMatch } from './services/matchingEngine';
 import { generateLatexResume } from './services/latexService';
 import { parseResumeText } from './services/parserService';
 import { executeResumeEditInstruction } from './services/aiAssistantService';
-import { searchRealWorldJobs } from './services/realJobService';
+import { searchRealWorldJobsWithMeta } from './services/realJobService';
 import {
   CandidateProfile,
   JobListing,
@@ -39,6 +39,7 @@ app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Session-ID', 'Accept'],
+  exposedHeaders: ['X-Provider-Warnings'],
   credentials: true
 }));
 app.options('*', cors());
@@ -548,6 +549,7 @@ app.get('/api/jobs', async (req: Request, res: Response) => {
   const flaskUrl = `${FLASK_SERVICE_URL}/api/jobs${queryStr}`;
 
   let rawJobs: JobListing[] | null = null;
+  let providerWarnings: string[] = [];
 
   // 1. Attempt Flask Job Service first if configured & running
   try {
@@ -571,25 +573,29 @@ app.get('/api/jobs', async (req: Request, res: Response) => {
     // Flask service is not active (e.g. running on Vercel serverless)
   }
 
-  // 2. Query live genuine vacancies from authorized public providers directly in Node (The Muse, Remotive, Arbeitnow)
+  // 2. Query live genuine vacancies from authorized public providers directly in Node (Adzuna, The Muse, Remotive, Arbeitnow)
   if (!rawJobs) {
     try {
-      const liveRealJobs = await searchRealWorldJobs({
+      const { jobs: liveRealJobs, warnings } = await searchRealWorldJobsWithMeta({
         role: searchRole || undefined,
         location: effectiveLocation || undefined,
         workMode: resolvedWorkMode !== 'All' ? resolvedWorkMode : undefined,
         experienceLevel: resolvedExp !== 'All' ? resolvedExp : undefined,
+        page: page ? Number(page) : 1,
         limit: limit ? Number(limit) : 20,
         requestId: reqId,
         resumeLocation: sessionLoc,
         resumeRole: sessionRole,
         resumeWorkMode: sessionWorkMode
       });
+      providerWarnings = warnings;
       if (liveRealJobs.length > 0) {
         rawJobs = liveRealJobs;
       }
     } catch (realErr: any) {
-      console.warn(`[GigSync] Direct external job query notice [${reqId}]:`, realErr.message);
+      const errMsg = realErr?.message || String(realErr);
+      console.warn(`[GigSync] Direct external job query notice [${reqId}]:`, errMsg);
+      providerWarnings.push(`Job search provider error (${errMsg}).`);
     }
   }
 
@@ -608,6 +614,10 @@ app.get('/api/jobs', async (req: Request, res: Response) => {
       matchSummary: match.explanation
     };
   });
+
+  if (providerWarnings.length > 0) {
+    res.setHeader('X-Provider-Warnings', JSON.stringify(providerWarnings));
+  }
 
   res.json(jobsWithScores);
 });

@@ -262,6 +262,77 @@ export const api = {
   },
 
   // Jobs
+  async getJobsWithMeta(
+    filters?: {
+      keyword?: string;
+      role?: string;
+      workMode?: string;
+      experienceLevel?: string;
+      location?: string;
+      skills?: string[];
+      page?: number;
+      limit?: number;
+    },
+    options?: RequestInit
+  ): Promise<{ jobs: JobListing[]; warnings: string[] }> {
+    const params = new URLSearchParams();
+    if (filters?.role) params.append('role', filters.role);
+    if (filters?.keyword) params.append('keyword', filters.keyword);
+    if (filters?.workMode) params.append('workMode', filters.workMode);
+    if (filters?.experienceLevel) params.append('experienceLevel', filters.experienceLevel);
+    if (filters?.location) params.append('location', filters.location);
+    if (filters?.skills && filters.skills.length > 0) params.append('skills', filters.skills.join(','));
+    if (filters?.page) params.append('page', String(filters.page));
+    if (filters?.limit) params.append('limit', String(filters.limit));
+
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const url = `${API_BASE}/jobs${query}`;
+    const res = await fetch(url, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...(options?.headers || {})
+      }
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('text/html')) {
+      throw new Error(
+        `API endpoint '/jobs${query}' returned HTML instead of JSON. The request was likely misrouted to the frontend index page. Verify that the backend server is running and VITE_API_URL is configured correctly.`
+      );
+    }
+
+    if (!res.ok) {
+      let errMsg = `Request to /jobs${query} failed with status ${res.status}`;
+      try {
+        const errData = await res.json();
+        if (errData && errData.error) errMsg = errData.error;
+      } catch {
+        // Response was not JSON
+      }
+      throw new Error(errMsg);
+    }
+
+    let warnings: string[] = [];
+    const rawWarnings = res.headers.get('X-Provider-Warnings');
+    if (rawWarnings) {
+      try {
+        const parsed = JSON.parse(rawWarnings);
+        if (Array.isArray(parsed)) warnings = parsed.map(String);
+      } catch {
+        warnings = [rawWarnings];
+      }
+    }
+
+    const data = await res.json();
+    const jobs: JobListing[] = Array.isArray(data) ? data : (data.jobs || []);
+    if (!warnings.length && Array.isArray(data?.warnings)) {
+      warnings = data.warnings.map(String);
+    }
+    return { jobs, warnings };
+  },
+
   async getJobs(
     filters?: {
       keyword?: string;
@@ -275,19 +346,8 @@ export const api = {
     },
     options?: RequestInit
   ): Promise<JobListing[]> {
-    const params = new URLSearchParams();
-    if (filters?.role) params.append('role', filters.role);
-    if (filters?.keyword) params.append('keyword', filters.keyword);
-    if (filters?.workMode) params.append('workMode', filters.workMode);
-    if (filters?.experienceLevel) params.append('experienceLevel', filters.experienceLevel);
-    if (filters?.location) params.append('location', filters.location);
-    if (filters?.skills && filters.skills.length > 0) params.append('skills', filters.skills.join(','));
-    if (filters?.page) params.append('page', String(filters.page));
-    if (filters?.limit) params.append('limit', String(filters.limit));
-
-    const query = params.toString() ? `?${params.toString()}` : '';
-    const res = await request<any>(`/jobs${query}`, options);
-    return Array.isArray(res) ? res : (res.jobs || []);
+    const { jobs } = await this.getJobsWithMeta(filters, options);
+    return jobs;
   },
 
   async getJobById(id: string): Promise<{ job: JobListing; match: JobMatchResult }> {

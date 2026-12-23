@@ -71,31 +71,71 @@ function fetchJson(url: string, headers: Record<string, string> = {}): Promise<a
   });
 }
 
-/**
- * Searches real-world job postings directly from authorized public providers:
- * - The Muse (US, Tech, Global corporate with location endpoints)
- * - Remotive (Remote software engineering with geographic candidate eligibility)
- * - Arbeitnow (European, Hybrid, and Remote tech vacancies)
- *
- * Enforces strict geographic matching using locationService.
- */
-export async function searchRealWorldJobs(options: {
+export interface JobSearchOptions {
   role?: string;
   location?: string;
   workMode?: string;
   experienceLevel?: string;
+  page?: number;
   limit?: number;
   requestId?: string;
   resumeLocation?: string;
   resumeRole?: string;
   resumeWorkMode?: string;
-}): Promise<JobListing[]> {
-  const { role, location, workMode, experienceLevel, limit = 20, requestId = `req_${Date.now()}`, resumeLocation, resumeRole, resumeWorkMode } = options;
+}
+
+export interface JobSearchResult {
+  jobs: JobListing[];
+  warnings: string[];
+}
+
+const ADZUNA_COUNTRY_MAP: Record<string, string> = {
+  IN: 'in',
+  US: 'us',
+  GB: 'gb',
+  CA: 'ca',
+  AU: 'au',
+  DE: 'de',
+  FR: 'fr',
+  NL: 'nl'
+};
+
+const ADZUNA_CURRENCY_MAP: Record<string, string> = {
+  in: '₹',
+  us: '$',
+  gb: '£',
+  ca: 'CA$',
+  au: 'A$',
+  de: '€',
+  fr: '€',
+  nl: '€'
+};
+
+/**
+ * Searches real-world job postings directly from authorized public providers:
+ * - Adzuna (India/Bengaluru, US, UK, Global location-based search; requires ADZUNA_APP_ID & ADZUNA_APP_KEY)
+ * - The Muse (US, Tech, Global corporate with location endpoints)
+ * - Remotive (Remote software engineering with geographic candidate eligibility)
+ * - Arbeitnow (European, Hybrid, and Remote tech vacancies)
+ *
+ * Enforces strict geographic matching using locationService and surfaces provider errors via warnings.
+ */
+export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Promise<JobSearchResult> {
+  const { role, location, workMode, experienceLevel, page = 1, limit = 20, requestId = `req_${Date.now()}`, resumeLocation, resumeRole, resumeWorkMode } = options;
   const results: JobListing[] = [];
+  const warnings: string[] = [];
   const seenKeys = new Set<string>();
+
+  const addWarning = (msg: string) => {
+    if (!warnings.includes(msg)) {
+      warnings.push(msg);
+    }
+  };
 
   const locCriteria = parseLocationQuery(location);
 
+  let adzunaRawCount = 0;
+  let adzunaFilteredCount = 0;
   let museRawCount = 0;
   let museFilteredCount = 0;
   let remotiveRawCount = 0;
@@ -106,7 +146,7 @@ export async function searchRealWorldJobs(options: {
   // Rule A: Missing, ambiguous, or unrecognized location returns honest 0 vacancies
   if (locCriteria.isUnrecognized) {
     console.info(`[JobSearchTelemetry][${requestId}] Unrecognized location "${location}". Returning 0 vacancies.`);
-    return [];
+    return { jobs: [], warnings: [] };
   }
 
   // Determine provider query parameters based on canonical location
@@ -130,7 +170,140 @@ export async function searchRealWorldJobs(options: {
   }
 
   // Run external searches concurrently
-  const [museRes, remotiveRes, arbeitnowRes] = await Promise.allSettled([
+  const [adzunaRes, museRes, remotiveRes, arbeitnowRes] = await Promise.allSettled([
+    // 0. Adzuna (Server-friendly live API for India/Bengaluru, US, UK, etc.)
+    (async () => {
+      const appId = (process.env.ADZUNA_APP_ID || '').trim();
+      const appKey = (process.env.ADZUNA_APP_KEY || '').trim();
+      const adzunaCountry = locCriteria.countryCode ? ADZUNA_COUNTRY_MAP[locCriteria.countryCode] : undefined;
+
+      if (!adzunaCountry) {
+        return [];
+      }
+
+      if (!appId || !appKey) {
+        const msg = 'Adzuna is not configured (set ADZUNA_APP_ID and ADZUNA_APP_KEY for live city-level listings).';
+        console.info(`[JobSearchTelemetry][${requestId}] ${msg}`);
+        if (locCriteria.countryCode === 'IN' || locCriteria.countryCode === 'US') {
+          addWarning(msg);
+        }
+        return [];
+      }
+
+      const params = new URLSearchParams({
+        app_id: appId,
+        app_key: appKey,
+        results_per_page: String(Math.min(limit, 50)),
+        'content-type': 'application/json'
+      });
+      if (role && role.trim()) {
+        params.set('what', role.trim());
+      }
+      if (locCriteria.city) {
+        params.set('where', locCriteria.city);
+      }
+
+      const adzunaUrl = `https://api.adzuna.com/v1/api/jobs/${adzunaCountry}/search/${Math.max(1, page)}?${params.toString()}`;
+      try {
+        const data = await fetchJson(adzunaUrl);
+        const jobs = data.results || [];
+        adzunaRawCount += jobs.length;
+        const out: JobListing[] = [];
+
+        for (const item of jobs) {
+          const title = cleanHtml(item.title || 'Software Engineer');
+          const company = item.company?.display_name || 'Confidential Employer';
+          const rawLoc = item.location || {};
+          const rawArea: string[] = Array.isArray(rawLoc.area) ? rawLoc.area : [];
+          const locStr = rawLoc.display_name || rawArea.join(', ') || locCriteria.city || locCriteria.countryName || '';
+          const desc = cleanHtml(item.description || '');
+          const fullText = `${title} ${desc} ${locStr}`.toLowerCase();
+
+          const isJobRemote =
+            locStr.toLowerCase().includes('remote') ||
+            fullText.includes('work from home') ||
+            /\bwfh\b/.test(fullText) ||
+            fullText.includes('remote');
+
+          let detectedMode: 'Remote' | 'Hybrid' | 'On-site' = 'On-site';
+          if (fullText.includes('hybrid')) {
+            detectedMode = 'Hybrid';
+          } else if (isJobRemote) {
+            detectedMode = 'Remote';
+          }
+
+          const { isMatch, eligibility } = isJobLocationMatch(
+            locStr,
+            detectedMode === 'Remote',
+            locCriteria,
+            [locStr, ...rawArea],
+            workMode
+          );
+          if (!isMatch) continue;
+
+          if (workMode && workMode !== 'All' && detectedMode !== workMode) continue;
+
+          let detectedExp: 'Internship' | 'Entry-level' | 'Junior' | 'Mid-level' = 'Entry-level';
+          if (fullText.includes('intern')) detectedExp = 'Internship';
+          else if (fullText.includes('junior') || fullText.includes('associate') || fullText.includes('entry level') || fullText.includes('fresher')) detectedExp = 'Junior';
+          else if (fullText.includes('senior') || fullText.includes('lead') || fullText.includes('principal') || fullText.includes('mid')) detectedExp = 'Mid-level';
+
+          if (experienceLevel && experienceLevel !== 'All' && detectedExp !== experienceLevel) continue;
+
+          const currency = ADZUNA_CURRENCY_MAP[adzunaCountry] || '$';
+          const salMin = item.salary_min;
+          const salMax = item.salary_max;
+          let salaryRange = 'Competitive / Dependent on experience';
+          if (salMin && salMax) {
+            salaryRange = `${currency}${Math.round(salMin).toLocaleString('en-US')} - ${currency}${Math.round(salMax).toLocaleString('en-US')} / year`;
+          } else if (salMin) {
+            salaryRange = `From ${currency}${Math.round(salMin).toLocaleString('en-US')} / year`;
+          }
+
+          const skills = extractSkills(`${title} ${desc}`);
+          const constraints = [`Verified Location: ${locStr}`];
+          if (eligibility) constraints.push(`Geographic Eligibility: ${eligibility}`);
+
+          out.push({
+            id: `adzuna_${item.id}`,
+            source: 'Adzuna',
+            sourceJobId: String(item.id),
+            title,
+            company,
+            location: locStr,
+            workMode: detectedMode,
+            experienceLevel: detectedExp,
+            salaryRange,
+            description: desc.slice(0, 1000) + (desc.length > 1000 ? '...' : ''),
+            requirements: {
+              essentialSkills: skills.essential,
+              preferredSkills: skills.preferred,
+              constraints,
+              minYearsExperience: detectedExp === 'Internship' || detectedExp === 'Entry-level' ? 0 : 1
+            },
+            postedAt: item.created || new Date().toISOString(),
+            applyUrl: item.redirect_url || `https://www.adzuna.com/details/${item.id}`,
+            verified: true
+          });
+        }
+
+        adzunaFilteredCount = out.length;
+        return out;
+      } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        if (errMsg.includes('HTTP 401') || errMsg.includes('HTTP 403')) {
+          const msg = `Adzuna authentication failed (${errMsg}). Verify ADZUNA_APP_ID and ADZUNA_APP_KEY.`;
+          console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+          addWarning(msg);
+        } else {
+          const msg = `Adzuna request failed (${errMsg}).`;
+          console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+          addWarning(msg);
+        }
+        return [];
+      }
+    })(),
+
     // 1. The Muse (US, India, UK, Global corporate)
     (async () => {
       const urlsToTry = [
@@ -213,7 +386,14 @@ export async function searchRealWorldJobs(options: {
               verified: true
             });
           }
-        } catch {}
+        } catch (err: any) {
+          const errMsg = err?.message || String(err);
+          const warning = errMsg.includes('HTTP 403')
+            ? 'The Muse returned HTTP 403 (blocked by bot/Cloudflare challenge from this server). Listings from The Muse could not be loaded.'
+            : `The Muse request failed (${errMsg}).`;
+          console.warn(`[JobSearchTelemetry][${requestId}] ${warning} URL: ${museUrl}`);
+          addWarning(warning);
+        }
       }
       museFilteredCount = out.length;
       return out;
@@ -359,9 +539,30 @@ export async function searchRealWorldJobs(options: {
   ]);
 
   const candidates: JobListing[][] = [];
+  if (adzunaRes.status === 'fulfilled') candidates.push(adzunaRes.value);
+  else {
+    const msg = `Adzuna request failed (${adzunaRes.reason?.message || adzunaRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
   if (museRes.status === 'fulfilled') candidates.push(museRes.value);
+  else {
+    const msg = `The Muse request failed (${museRes.reason?.message || museRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
   if (remotiveRes.status === 'fulfilled') candidates.push(remotiveRes.value);
+  else {
+    const msg = `Remotive request failed (${remotiveRes.reason?.message || remotiveRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
   if (arbeitnowRes.status === 'fulfilled') candidates.push(arbeitnowRes.value);
+  else {
+    const msg = `Arbeitnow request failed (${arbeitnowRes.reason?.message || arbeitnowRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
 
   // Group and sort: local / on-site matches first, then verified eligible remote matches
   const localListings: JobListing[] = [];
@@ -389,9 +590,17 @@ export async function searchRealWorldJobs(options: {
 
   console.info(`[JobSearchTelemetry][${requestId}] Confirmed Resume Location: "${resumeLocation || 'None'}", Target Role: "${resumeRole || 'None'}", Work Preference: "${resumeWorkMode || 'All'}"`);
   console.info(`[JobSearchTelemetry][${requestId}] API Parameters: role="${role || ''}", location="${location || ''}", workMode="${workMode || 'All'}", expLevel="${experienceLevel || 'All'}", limit=${limit}`);
-  console.info(`[JobSearchTelemetry][${requestId}] Provider Raw Counts: The Muse=${museRawCount}, Remotive=${remotiveRawCount}, Arbeitnow=${arbeitnowRawCount}`);
-  console.info(`[JobSearchTelemetry][${requestId}] Location Filtered Counts: The Muse=${museFilteredCount}, Remotive=${remotiveFilteredCount}, Arbeitnow=${arbeitnowFilteredCount}`);
+  console.info(`[JobSearchTelemetry][${requestId}] Provider Raw Counts: Adzuna=${adzunaRawCount}, The Muse=${museRawCount}, Remotive=${remotiveRawCount}, Arbeitnow=${arbeitnowRawCount}`);
+  console.info(`[JobSearchTelemetry][${requestId}] Location Filtered Counts: Adzuna=${adzunaFilteredCount}, The Muse=${museFilteredCount}, Remotive=${remotiveFilteredCount}, Arbeitnow=${arbeitnowFilteredCount}`);
+  if (warnings.length > 0) {
+    console.warn(`[JobSearchTelemetry][${requestId}] Provider Warnings: ${warnings.join(' | ')}`);
+  }
   console.info(`[JobSearchTelemetry][${requestId}] Final Displayed Results: ${finalResults.length}`);
 
-  return finalResults;
+  return { jobs: finalResults, warnings };
+}
+
+export async function searchRealWorldJobs(options: JobSearchOptions): Promise<JobListing[]> {
+  const { jobs } = await searchRealWorldJobsWithMeta(options);
+  return jobs;
 }

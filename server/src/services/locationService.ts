@@ -292,10 +292,11 @@ function verifyRemoteEligibility(
   const isWorldwide = allLocsLower.includes('worldwide') || allLocsLower.includes('anywhere') || allLocsLower.includes('global');
 
   if (criteria.countryCode === 'IN') {
-    // Strictly reject remote jobs restricted to Americas or Europe
+    // Strictly reject remote jobs exclusively restricted to non-India regions
     const restrictedToOthers = [
-      'usa only', 'us only', 'united states only', 'us citizens', 'north america',
-      'canada only', 'europe only', 'uk only', 'germany only', 'latin america'
+      'usa only', 'us only', 'united states only', 'us citizens',
+      'canada only', 'europe only', 'uk only', 'germany only',
+      'north america only', 'latin america only'
     ];
     if (restrictedToOthers.some(r => allLocsLower.includes(r))) {
       return { isMatch: false, reason: 'Remote job restricted to non-India locations' };

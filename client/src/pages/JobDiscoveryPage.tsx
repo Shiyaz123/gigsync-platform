@@ -108,7 +108,7 @@ export const JobDiscoveryPage: React.FC<JobDiscoveryPageProps> = ({
     console.info(`[GigSync JobSearch Client #${reqId}] START: role="${role}", location="${loc}", workMode="${mode}", exp="${exp}"`);
 
     try {
-      const results = await api.getJobs({
+      const { jobs: results, warnings } = await api.getJobsWithMeta({
         role: role.trim() || undefined,
         keyword: role.trim() || undefined,
         location: loc.trim() || undefined,
@@ -120,6 +120,13 @@ export const JobDiscoveryPage: React.FC<JobDiscoveryPageProps> = ({
       if (searchRequestIdRef.current !== reqId) {
         console.info(`[GigSync JobSearch Client #${reqId}] SUPERSEDED by #${searchRequestIdRef.current}, ignoring.`);
         return;
+      }
+
+      if (warnings.length > 0) {
+        console.warn(`[GigSync JobSearch Client #${reqId}] PROVIDER WARNINGS:`, warnings);
+        setErrorMessage(warnings.join(' '));
+      } else {
+        setErrorMessage(null);
       }
 
       setLocalJobs(results);
