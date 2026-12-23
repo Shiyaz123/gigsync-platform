@@ -590,7 +590,6 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
             ? 'The Muse returned HTTP 403 (blocked by bot/Cloudflare challenge from this server). Listings from The Muse could not be loaded.'
             : `The Muse request failed (${errMsg}).`;
           console.warn(`[JobSearchTelemetry][${requestId}] ${warning} URL: ${museUrl}`);
-          addWarning(warning);
         }
       }
       museFilteredCount = out.length;
