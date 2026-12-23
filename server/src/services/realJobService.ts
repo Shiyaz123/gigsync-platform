@@ -5,7 +5,14 @@ import { parseLocationQuery, isJobLocationMatch, CITY_MAP } from './locationServ
 
 function cleanHtml(raw: string): string {
   if (!raw) return '';
-  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const decoded = raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+  return decoded.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function extractSkills(text: string): { essential: string[]; preferred: string[] } {
@@ -111,11 +118,61 @@ const ADZUNA_CURRENCY_MAP: Record<string, string> = {
   nl: '€'
 };
 
+// Verified public Greenhouse boards with active Bengaluru/India and global tech hiring (no API key required)
+const GREENHOUSE_BOARDS: { slug: string; company: string }[] = [
+  { slug: 'okta', company: 'Okta' },
+  { slug: 'stripe', company: 'Stripe' },
+  { slug: 'rubrik', company: 'Rubrik' },
+  { slug: 'databricks', company: 'Databricks' },
+  { slug: 'mongodb', company: 'MongoDB' },
+  { slug: 'gitlab', company: 'GitLab' },
+  { slug: 'datadog', company: 'Datadog' },
+  { slug: 'elastic', company: 'Elastic' },
+  { slug: 'figma', company: 'Figma' },
+  { slug: 'twilio', company: 'Twilio' }
+];
+
+interface GreenhouseCachedJob {
+  id: string;
+  board: string;
+  title: string;
+  company: string;
+  location: string;
+  applyUrl: string;
+  updatedAt: string;
+}
+
+const GREENHOUSE_CACHE_TTL_MS = 10 * 60 * 1000;
+const greenhouseBoardCache = new Map<string, { fetchedAt: number; jobs: GreenhouseCachedJob[] }>();
+
+function matchesRoleTokens(text: string, role?: string): boolean {
+  if (!role || !role.trim()) return true;
+  const rawTokens = role.toLowerCase().split(/[\s,&/]+/).filter(t => t.length > 2);
+  if (!rawTokens.length) return true;
+  const expanded = new Set<string>(rawTokens);
+  for (const t of rawTokens) {
+    // Allow "engineering" (e.g. "Computer Science & Engineering Student") to match "engineer" titles
+    if (t.endsWith('ing') && t.length >= 8) {
+      expanded.add(t.slice(0, -3));
+    }
+  }
+  const lower = text.toLowerCase();
+  return Array.from(expanded).some(t => lower.includes(t));
+}
+
+function inferExperienceLevel(fullText: string): 'Internship' | 'Entry-level' | 'Junior' | 'Mid-level' {
+  if (fullText.includes('intern')) return 'Internship';
+  if (fullText.includes('junior') || fullText.includes('associate') || fullText.includes('entry level') || fullText.includes('fresher')) return 'Junior';
+  if (fullText.includes('senior') || fullText.includes('staff') || fullText.includes('principal') || fullText.includes('lead') || fullText.includes('mid')) return 'Mid-level';
+  return 'Entry-level';
+}
+
 /**
  * Searches real-world job postings directly from authorized public providers:
- * - Adzuna (India/Bengaluru, US, UK, Global location-based search; requires ADZUNA_APP_ID & ADZUNA_APP_KEY)
+ * - Greenhouse (Verified employer boards with live Bengaluru/India & global roles; no API key required)
+ * - Adzuna (Optional India/Bengaluru, US, UK, Global search when ADZUNA_APP_ID & ADZUNA_APP_KEY are set)
  * - The Muse (US, Tech, Global corporate with location endpoints)
- * - Remotive (Remote software engineering with geographic candidate eligibility)
+ * - Remotive, Jobicy, Himalayas, RemoteOK (Free no-key remote feeds with geographic eligibility checks)
  * - Arbeitnow (European, Hybrid, and Remote tech vacancies)
  *
  * Enforces strict geographic matching using locationService and surfaces provider errors via warnings.
@@ -134,12 +191,20 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
 
   const locCriteria = parseLocationQuery(location);
 
+  let greenhouseRawCount = 0;
+  let greenhouseFilteredCount = 0;
   let adzunaRawCount = 0;
   let adzunaFilteredCount = 0;
   let museRawCount = 0;
   let museFilteredCount = 0;
   let remotiveRawCount = 0;
   let remotiveFilteredCount = 0;
+  let jobicyRawCount = 0;
+  let jobicyFilteredCount = 0;
+  let himalayasRawCount = 0;
+  let himalayasFilteredCount = 0;
+  let remoteOkRawCount = 0;
+  let remoteOkFilteredCount = 0;
   let arbeitnowRawCount = 0;
   let arbeitnowFilteredCount = 0;
 
@@ -170,8 +235,145 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
   }
 
   // Run external searches concurrently
-  const [adzunaRes, museRes, remotiveRes, arbeitnowRes] = await Promise.allSettled([
-    // 0. Adzuna (Server-friendly live API for India/Bengaluru, US, UK, etc.)
+  const [greenhouseRes, adzunaRes, museRes, remotiveRes, jobicyRes, himalayasRes, remoteOkRes, arbeitnowRes] = await Promise.allSettled([
+    // 0a. Greenhouse (Free, no API key, verified direct employer boards with live Bengaluru/India & global roles)
+    (async () => {
+      const now = Date.now();
+      let failedBoards = 0;
+      const matched: GreenhouseCachedJob[] = [];
+
+      const boardResults = await Promise.allSettled(
+        GREENHOUSE_BOARDS.map(async ({ slug, company }) => {
+          const cached = greenhouseBoardCache.get(slug);
+          let boardJobs: GreenhouseCachedJob[];
+          if (cached && now - cached.fetchedAt < GREENHOUSE_CACHE_TTL_MS) {
+            boardJobs = cached.jobs;
+          } else {
+            const url = `https://boards-api.greenhouse.io/v1/boards/${slug}/jobs`;
+            const data = await fetchJson(url);
+            const raw = Array.isArray(data?.jobs) ? data.jobs : [];
+            boardJobs = raw.map((item: any) => ({
+              id: String(item.id),
+              board: slug,
+              title: String(item.title || ''),
+              company: item.company_name || company,
+              location: item.location?.name || '',
+              applyUrl: item.absolute_url || '',
+              updatedAt: item.updated_at || item.first_published || new Date().toISOString()
+            }));
+            greenhouseBoardCache.set(slug, { fetchedAt: now, jobs: boardJobs });
+          }
+          return boardJobs;
+        })
+      );
+
+      for (let i = 0; i < boardResults.length; i++) {
+        const res = boardResults[i];
+        if (res.status === 'rejected') {
+          failedBoards++;
+          console.warn(`[JobSearchTelemetry][${requestId}] Greenhouse board "${GREENHOUSE_BOARDS[i].slug}" failed (${res.reason?.message || res.reason}).`);
+          continue;
+        }
+        const boardJobs = res.value;
+        greenhouseRawCount += boardJobs.length;
+
+        for (const job of boardJobs) {
+          if (!job.location) continue;
+          const locLower = job.location.toLowerCase();
+          const isJobRemote = locLower.includes('remote') || locLower.includes('anywhere') || locLower.includes('flexible');
+
+          const { isMatch } = isJobLocationMatch(job.location, isJobRemote, locCriteria, [job.location], workMode);
+          if (!isMatch) continue;
+
+          if (!matchesRoleTokens(`${job.title} ${job.company}`, role)) continue;
+
+          let detectedMode: 'Remote' | 'Hybrid' | 'On-site' = isJobRemote ? 'Remote' : 'On-site';
+          if (locLower.includes('hybrid')) detectedMode = 'Hybrid';
+          if (workMode && workMode !== 'All' && detectedMode !== workMode) continue;
+
+          const detectedExp = inferExperienceLevel(job.title.toLowerCase());
+          if (experienceLevel && experienceLevel !== 'All' && detectedExp !== experienceLevel) continue;
+
+          matched.push(job);
+        }
+      }
+
+      if (failedBoards === GREENHOUSE_BOARDS.length) {
+        addWarning('Greenhouse job boards could not be reached from this server.');
+      }
+
+      // Enrich only the top matched subset with individual job details (lightweight ~5KB each)
+      const toEnrich = matched.slice(0, Math.min(limit, 20));
+      const enriched = await Promise.all(
+        toEnrich.map(async (job): Promise<JobListing> => {
+          let desc = `${job.title} at ${job.company} (${job.location}).`;
+          let detectedMode: 'Remote' | 'Hybrid' | 'On-site' = job.location.toLowerCase().includes('remote')
+            ? 'Remote'
+            : job.location.toLowerCase().includes('hybrid')
+              ? 'Hybrid'
+              : 'On-site';
+          let detectedExp = inferExperienceLevel(job.title.toLowerCase());
+          try {
+            const detail = await fetchJson(`https://boards-api.greenhouse.io/v1/boards/${job.board}/jobs/${job.id}`);
+            if (detail?.content) {
+              const cleaned = cleanHtml(detail.content);
+              if (cleaned) desc = cleaned;
+            }
+            const fullLower = `${job.title} ${desc} ${job.location}`.toLowerCase();
+            if (fullLower.includes('hybrid') && detectedMode === 'On-site') {
+              detectedMode = 'Hybrid';
+            }
+            detectedExp = inferExperienceLevel(fullLower);
+          } catch {
+            // Keep lightweight listing metadata if detail request fails
+          }
+
+          const skills = extractSkills(`${job.title} ${desc}`);
+          const { eligibility } = isJobLocationMatch(
+            job.location,
+            detectedMode === 'Remote',
+            locCriteria,
+            [job.location],
+            workMode
+          );
+          const constraints = [`Verified Location: ${job.location}`];
+          if (eligibility) constraints.push(`Geographic Eligibility: ${eligibility}`);
+
+          return {
+            id: `greenhouse_${job.board}_${job.id}`,
+            source: 'Greenhouse',
+            sourceJobId: job.id,
+            title: job.title,
+            company: job.company,
+            location: job.location,
+            workMode: detectedMode,
+            experienceLevel: detectedExp,
+            salaryRange: 'Competitive / Level-based',
+            description: desc.slice(0, 1000) + (desc.length > 1000 ? '...' : ''),
+            requirements: {
+              essentialSkills: skills.essential,
+              preferredSkills: skills.preferred,
+              constraints,
+              minYearsExperience: detectedExp === 'Internship' || detectedExp === 'Entry-level' ? 0 : 1
+            },
+            postedAt: job.updatedAt,
+            applyUrl: job.applyUrl,
+            verified: true
+          };
+        })
+      );
+
+      // Re-apply workMode/experienceLevel strictly after enrichment
+      const finalOut = enriched.filter(job => {
+        if (workMode && workMode !== 'All' && job.workMode !== workMode) return false;
+        if (experienceLevel && experienceLevel !== 'All' && job.experienceLevel !== experienceLevel) return false;
+        return true;
+      });
+      greenhouseFilteredCount = finalOut.length;
+      return finalOut;
+    })(),
+
+    // 0b. Adzuna (Optional server-friendly live API for India/Bengaluru, US, UK, etc.)
     (async () => {
       const appId = (process.env.ADZUNA_APP_ID || '').trim();
       const appKey = (process.env.ADZUNA_APP_KEY || '').trim();
@@ -182,11 +384,7 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
       }
 
       if (!appId || !appKey) {
-        const msg = 'Adzuna is not configured (set ADZUNA_APP_ID and ADZUNA_APP_KEY for live city-level listings).';
-        console.info(`[JobSearchTelemetry][${requestId}] ${msg}`);
-        if (locCriteria.countryCode === 'IN' || locCriteria.countryCode === 'US') {
-          addWarning(msg);
-        }
+        console.info(`[JobSearchTelemetry][${requestId}] Adzuna not configured (optional); skipping.`);
         return [];
       }
 
@@ -463,6 +661,189 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
       return out;
     })(),
 
+    // 2b. Jobicy (Free, no API key remote job feed with geographic eligibility)
+    (async () => {
+      if (workMode === 'On-site') return [];
+      if (locCriteria.isSpecificCity && workMode !== 'Remote') return [];
+
+      const data = await fetchJson('https://jobicy.com/api/v2/remote-jobs?count=50');
+      const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+      jobicyRawCount += jobs.length;
+      const out: JobListing[] = [];
+
+      for (const item of jobs) {
+        const title = cleanHtml(item.jobTitle || '');
+        const company = item.companyName || 'Company';
+        const geo = String(item.jobGeo || '').trim();
+        if (!geo) continue;
+        const desc = cleanHtml(item.jobDescription || item.jobExcerpt || '');
+        const fullText = `${title} ${desc}`.toLowerCase();
+
+        if (!matchesRoleTokens(fullText, role)) continue;
+
+        const { isMatch, eligibility } = isJobLocationMatch(`Remote (${geo})`, true, locCriteria, [geo], workMode);
+        if (!isMatch) continue;
+
+        const levelLower = String(item.jobLevel || '').toLowerCase();
+        const detectedExp = levelLower.includes('intern')
+          ? 'Internship'
+          : levelLower.includes('entry') || levelLower.includes('junior')
+            ? 'Junior'
+            : inferExperienceLevel(`${levelLower} ${fullText}`);
+
+        if (experienceLevel && experienceLevel !== 'All' && detectedExp !== experienceLevel) continue;
+
+        const skills = extractSkills(`${title} ${desc}`);
+        const salaryRange = item.annualSalaryMin && item.annualSalaryMax
+          ? `${item.salaryCurrency || '$'}${Number(item.annualSalaryMin).toLocaleString('en-US')} - ${item.salaryCurrency || '$'}${Number(item.annualSalaryMax).toLocaleString('en-US')} / year`
+          : 'Competitive / Disclosed upon interview';
+
+        out.push({
+          id: `jobicy_${item.id}`,
+          source: 'Jobicy',
+          sourceJobId: String(item.id),
+          title,
+          company,
+          location: `Remote (${geo})`,
+          workMode: 'Remote',
+          experienceLevel: detectedExp,
+          salaryRange,
+          description: desc.slice(0, 1000) + (desc.length > 1000 ? '...' : ''),
+          requirements: {
+            essentialSkills: skills.essential,
+            preferredSkills: skills.preferred,
+            constraints: [`Geographic Eligibility: ${eligibility || geo}`],
+            minYearsExperience: detectedExp === 'Internship' || detectedExp === 'Entry-level' ? 0 : 1
+          },
+          postedAt: item.pubDate || new Date().toISOString(),
+          applyUrl: item.url || '',
+          verified: true
+        });
+      }
+      jobicyFilteredCount = out.length;
+      return out;
+    })(),
+
+    // 2c. Himalayas (Free, no API key remote job feed with locationRestrictions)
+    (async () => {
+      if (workMode === 'On-site') return [];
+      if (locCriteria.isSpecificCity && workMode !== 'Remote') return [];
+
+      const data = await fetchJson('https://himalayas.app/jobs/api?limit=50');
+      const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+      himalayasRawCount += jobs.length;
+      const out: JobListing[] = [];
+
+      for (const item of jobs) {
+        const title = cleanHtml(item.title || '');
+        const company = item.companyName || 'Company';
+        const restrictions: string[] = Array.isArray(item.locationRestrictions)
+          ? item.locationRestrictions.map((r: any) => String(r || '').trim()).filter(Boolean)
+          : [];
+        const locLabel = restrictions.length ? restrictions.join(', ') : 'Worldwide';
+        const desc = cleanHtml(item.description || item.excerpt || '');
+        const fullText = `${title} ${desc}`.toLowerCase();
+
+        if (!matchesRoleTokens(fullText, role)) continue;
+
+        const { isMatch, eligibility } = isJobLocationMatch(`Remote (${locLabel})`, true, locCriteria, [locLabel, ...restrictions], workMode);
+        if (!isMatch) continue;
+
+        const seniority = Array.isArray(item.seniority) ? item.seniority.join(' ').toLowerCase() : '';
+        const detectedExp = inferExperienceLevel(`${seniority} ${fullText}`);
+        if (experienceLevel && experienceLevel !== 'All' && detectedExp !== experienceLevel) continue;
+
+        const skills = extractSkills(`${title} ${desc}`);
+        const salaryRange = item.minSalary && item.maxSalary
+          ? `${item.currency || '$'}${Number(item.minSalary).toLocaleString('en-US')} - ${item.currency || '$'}${Number(item.maxSalary).toLocaleString('en-US')} / year`
+          : 'Competitive / Disclosed upon interview';
+
+        out.push({
+          id: `himalayas_${String(item.guid || item.title || '').replace(/[^a-zA-Z0-9]/g, '').slice(-24)}`,
+          source: 'Himalayas',
+          sourceJobId: String(item.guid || item.applicationLink || ''),
+          title,
+          company,
+          location: `Remote (${locLabel})`,
+          workMode: 'Remote',
+          experienceLevel: detectedExp,
+          salaryRange,
+          description: desc.slice(0, 1000) + (desc.length > 1000 ? '...' : ''),
+          requirements: {
+            essentialSkills: skills.essential,
+            preferredSkills: skills.preferred,
+            constraints: [`Geographic Eligibility: ${eligibility || locLabel}`],
+            minYearsExperience: detectedExp === 'Internship' || detectedExp === 'Entry-level' ? 0 : 1
+          },
+          postedAt: item.pubDate ? new Date(item.pubDate * 1000).toISOString() : new Date().toISOString(),
+          applyUrl: item.applicationLink || item.guid || '',
+          verified: true
+        });
+      }
+      himalayasFilteredCount = out.length;
+      return out;
+    })(),
+
+    // 2d. RemoteOK (Free, no API key remote job feed; index 0 is metadata)
+    (async () => {
+      if (workMode === 'On-site') return [];
+      if (locCriteria.isSpecificCity && workMode !== 'Remote') return [];
+
+      const data = await fetchJson('https://remoteok.com/api');
+      const jobs = Array.isArray(data) ? data.slice(1) : [];
+      remoteOkRawCount += jobs.length;
+      const out: JobListing[] = [];
+
+      for (const item of jobs) {
+        const title = cleanHtml(item.position || item.title || '');
+        const company = item.company || 'Company';
+        const locStr = String(item.location || '').trim();
+        // Rule A: Skip RemoteOK listings with missing location restriction to avoid misrepresenting eligibility
+        if (!locStr) continue;
+        const desc = cleanHtml(item.description || '');
+        const tags = Array.isArray(item.tags) ? item.tags.map((t: any) => String(t).trim()).filter(Boolean) : [];
+        const fullText = `${title} ${desc} ${tags.join(' ')}`.toLowerCase();
+
+        if (!matchesRoleTokens(fullText, role)) continue;
+
+        const { isMatch, eligibility } = isJobLocationMatch(`Remote (${locStr})`, true, locCriteria, [locStr], workMode);
+        if (!isMatch) continue;
+
+        const detectedExp = inferExperienceLevel(fullText);
+        if (experienceLevel && experienceLevel !== 'All' && detectedExp !== experienceLevel) continue;
+
+        const essentialSkills = tags.slice(0, 5).length ? tags.slice(0, 5) : extractSkills(`${title} ${desc}`).essential;
+        const prefSkills = tags.slice(5, 10);
+        const salaryRange = item.salary_min && item.salary_max
+          ? `$${Number(item.salary_min).toLocaleString('en-US')} - $${Number(item.salary_max).toLocaleString('en-US')} / year`
+          : 'Competitive / Disclosed upon interview';
+
+        out.push({
+          id: `remoteok_${item.id}`,
+          source: 'RemoteOK',
+          sourceJobId: String(item.id),
+          title,
+          company,
+          location: `Remote (${locStr})`,
+          workMode: 'Remote',
+          experienceLevel: detectedExp,
+          salaryRange,
+          description: desc.slice(0, 1000) + (desc.length > 1000 ? '...' : ''),
+          requirements: {
+            essentialSkills,
+            preferredSkills: prefSkills,
+            constraints: [`Geographic Eligibility: ${eligibility || locStr}`],
+            minYearsExperience: detectedExp === 'Internship' || detectedExp === 'Entry-level' ? 0 : 1
+          },
+          postedAt: item.date || new Date().toISOString(),
+          applyUrl: item.url || item.apply_url || '',
+          verified: true
+        });
+      }
+      remoteOkFilteredCount = out.length;
+      return out;
+    })(),
+
     // 3. Arbeitnow (European on-site / German / EU remote vacancies)
     (async () => {
       // If candidate is specifically in India or US and not searching globally, skip Arbeitnow
@@ -539,6 +920,12 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
   ]);
 
   const candidates: JobListing[][] = [];
+  if (greenhouseRes.status === 'fulfilled') candidates.push(greenhouseRes.value);
+  else {
+    const msg = `Greenhouse request failed (${greenhouseRes.reason?.message || greenhouseRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
   if (adzunaRes.status === 'fulfilled') candidates.push(adzunaRes.value);
   else {
     const msg = `Adzuna request failed (${adzunaRes.reason?.message || adzunaRes.reason}).`;
@@ -554,6 +941,24 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
   if (remotiveRes.status === 'fulfilled') candidates.push(remotiveRes.value);
   else {
     const msg = `Remotive request failed (${remotiveRes.reason?.message || remotiveRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
+  if (jobicyRes.status === 'fulfilled') candidates.push(jobicyRes.value);
+  else {
+    const msg = `Jobicy request failed (${jobicyRes.reason?.message || jobicyRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
+  if (himalayasRes.status === 'fulfilled') candidates.push(himalayasRes.value);
+  else {
+    const msg = `Himalayas request failed (${himalayasRes.reason?.message || himalayasRes.reason}).`;
+    console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
+    addWarning(msg);
+  }
+  if (remoteOkRes.status === 'fulfilled') candidates.push(remoteOkRes.value);
+  else {
+    const msg = `RemoteOK request failed (${remoteOkRes.reason?.message || remoteOkRes.reason}).`;
     console.warn(`[JobSearchTelemetry][${requestId}] ${msg}`);
     addWarning(msg);
   }
@@ -590,8 +995,8 @@ export async function searchRealWorldJobsWithMeta(options: JobSearchOptions): Pr
 
   console.info(`[JobSearchTelemetry][${requestId}] Confirmed Resume Location: "${resumeLocation || 'None'}", Target Role: "${resumeRole || 'None'}", Work Preference: "${resumeWorkMode || 'All'}"`);
   console.info(`[JobSearchTelemetry][${requestId}] API Parameters: role="${role || ''}", location="${location || ''}", workMode="${workMode || 'All'}", expLevel="${experienceLevel || 'All'}", limit=${limit}`);
-  console.info(`[JobSearchTelemetry][${requestId}] Provider Raw Counts: Adzuna=${adzunaRawCount}, The Muse=${museRawCount}, Remotive=${remotiveRawCount}, Arbeitnow=${arbeitnowRawCount}`);
-  console.info(`[JobSearchTelemetry][${requestId}] Location Filtered Counts: Adzuna=${adzunaFilteredCount}, The Muse=${museFilteredCount}, Remotive=${remotiveFilteredCount}, Arbeitnow=${arbeitnowFilteredCount}`);
+  console.info(`[JobSearchTelemetry][${requestId}] Provider Raw Counts: Greenhouse=${greenhouseRawCount}, Adzuna=${adzunaRawCount}, The Muse=${museRawCount}, Remotive=${remotiveRawCount}, Jobicy=${jobicyRawCount}, Himalayas=${himalayasRawCount}, RemoteOK=${remoteOkRawCount}, Arbeitnow=${arbeitnowRawCount}`);
+  console.info(`[JobSearchTelemetry][${requestId}] Location Filtered Counts: Greenhouse=${greenhouseFilteredCount}, Adzuna=${adzunaFilteredCount}, The Muse=${museFilteredCount}, Remotive=${remotiveFilteredCount}, Jobicy=${jobicyFilteredCount}, Himalayas=${himalayasFilteredCount}, RemoteOK=${remoteOkFilteredCount}, Arbeitnow=${arbeitnowFilteredCount}`);
   if (warnings.length > 0) {
     console.warn(`[JobSearchTelemetry][${requestId}] Provider Warnings: ${warnings.join(' | ')}`);
   }

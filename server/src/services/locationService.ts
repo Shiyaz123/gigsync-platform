@@ -303,7 +303,7 @@ function verifyRemoteEligibility(
     }
 
     const allowedForIndia = ['worldwide', 'anywhere', 'global', 'apac', 'asia', 'india'];
-    if (allowedForIndia.some(a => allLocsLower.includes(a))) {
+    if (allowedForIndia.some(a => new RegExp(`(^|[^a-z0-9])${a}([^a-z0-9]|$)`, 'i').test(allLocsLower))) {
       return { isMatch: true, reason: 'Remote job eligible for India candidates', eligibility: isWorldwide ? 'Worldwide' : 'India / APAC' };
     }
     return { isMatch: false, reason: 'Remote eligibility not established for India' };
