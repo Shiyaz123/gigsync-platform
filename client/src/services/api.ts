@@ -289,6 +289,7 @@ export const api = {
     const url = `${API_BASE}/jobs${query}`;
     const res = await fetch(url, {
       ...options,
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',

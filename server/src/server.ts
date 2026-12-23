@@ -615,6 +615,11 @@ app.get('/api/jobs', async (req: Request, res: Response) => {
     };
   });
 
+  // Prevent ETag/304 responses from replaying stale headers (e.g. removed X-Provider-Warnings)
+  delete req.headers['if-none-match'];
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+
   if (providerWarnings.length > 0) {
     res.setHeader('X-Provider-Warnings', JSON.stringify(providerWarnings));
   }
